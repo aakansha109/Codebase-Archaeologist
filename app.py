@@ -446,7 +446,7 @@ with st.sidebar:
             rc1, rc2, rc3 = st.columns(3)
             rc1.metric("Hits", cstats["hits"])
             rc2.metric("Misses", cstats["misses"])
-            rc3.metric("Hit %", f"{cstats['hit_rate_percent']}%")
+            rc3.metric("Hit %", f"{round(cstats['hit_rate_percent'])}%")
         else:
             st.caption("⚪ Redis Cache: Off (fail-open). Set `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` or `REDIS_URL` to enable.")
     except Exception:

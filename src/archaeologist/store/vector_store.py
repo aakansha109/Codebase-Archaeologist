@@ -1,5 +1,7 @@
 import json
+import os
 import re
+import time
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel
@@ -28,14 +30,8 @@ class HybridVectorStore:
     
     def __init__(self, collection_name: str = settings.COLLECTION_NAME):
         self.collection_name = collection_name
-        
-        import os
-        qdrant_url = os.getenv("QDRANT_URL")
-        qdrant_api_key = os.getenv("QDRANT_API_KEY")
-        if qdrant_url:
-            self.client = QdrantClient(url=qdrant_url, api_key=qdrant_api_key)
-        else:
-            self.client = QdrantClient(path=str(settings.QDRANT_PATH))
+        self._using_local_fallback = False
+        self.client = self._create_client()
             
         self.chunks: Dict[str, CodeChunk] = {}
         self.bm25: Optional[BM25Okapi] = None
@@ -46,6 +42,16 @@ class HybridVectorStore:
             
         self._init_collection()
         self._load_cache()
+
+    def _create_client(self, force_local: bool = False) -> QdrantClient:
+        """Creates a QdrantClient for cloud URL (with timeout) or local persistent disk storage."""
+        qdrant_url = os.getenv("QDRANT_URL")
+        qdrant_api_key = os.getenv("QDRANT_API_KEY")
+        if qdrant_url and not force_local:
+            self._using_local_fallback = False
+            return QdrantClient(url=qdrant_url, api_key=qdrant_api_key, timeout=30)
+        self._using_local_fallback = bool(qdrant_url and force_local)
+        return QdrantClient(path=str(settings.QDRANT_PATH))
 
     @property
     def embedder(self):
@@ -262,12 +268,9 @@ class HybridVectorStore:
                 payload=payload
             ))
             
-        # Upload points to Qdrant in safe batches of 50 points (stays well within 32MB payload limit)
+        # Upload points to Qdrant in safe batches of 25 with retry + local Qdrant fallback
         if points:
-            batch_size = 50
-            for b_start in range(0, len(points), batch_size):
-                b_points = points[b_start:b_start + batch_size]
-                self.client.upsert(collection_name=self.collection_name, points=b_points)
+            self._upsert_points_resilient(points, vector_size)
             
         # Build BM25 index
         if corpus_tokens:
@@ -293,6 +296,48 @@ class HybridVectorStore:
                 json.dump(self.lineage_map, f, indent=2)
         except Exception as e:
             print(f"Warning: Failed to save lineage cache: {e}")
+
+    def _upsert_points_resilient(self, points: List[PointStruct], vector_size: int) -> None:
+        """Uploads points in batches with retry on connection reset and local Qdrant fallback."""
+        batch_size = 25
+        last_error: Optional[Exception] = None
+
+        for attempt in range(3):
+            try:
+                for b_start in range(0, len(points), batch_size):
+                    b_points = points[b_start:b_start + batch_size]
+                    self.client.upsert(collection_name=self.collection_name, points=b_points)
+                return
+            except Exception as e:
+                last_error = e
+                print(f"Warning: Qdrant upsert attempt {attempt + 1}/3 failed: {e}")
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    if os.getenv("QDRANT_URL") and not self._using_local_fallback:
+                        try:
+                            self.client = self._create_client()
+                        except Exception:
+                            pass
+
+        # Fallback to local disk Qdrant if remote cluster dropped/suspended connections
+        if os.getenv("QDRANT_URL") and not self._using_local_fallback:
+            print(f"Warning: Remote Qdrant unavailable ({last_error}). Falling back to local Qdrant store.")
+            try:
+                self.client = self._create_client(force_local=True)
+                try:
+                    self.client.delete_collection(self.collection_name)
+                except Exception:
+                    pass
+                self.client.create_collection(
+                    collection_name=self.collection_name,
+                    vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+                )
+                for b_start in range(0, len(points), batch_size):
+                    b_points = points[b_start:b_start + batch_size]
+                    self.client.upsert(collection_name=self.collection_name, points=b_points)
+                return
+            except Exception as fallback_err:
+                print(f"Warning: Local Qdrant fallback upsert failed, continuing with BM25 index: {fallback_err}")
 
     def search(self, query: str, top_k: int = 5) -> List[SearchResult]:
         """Performs Reciprocal Rank Fusion (RRF) search over Dense and Sparse results."""

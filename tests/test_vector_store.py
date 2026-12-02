@@ -75,3 +75,53 @@ def test_vector_store_clear_cache(tmp_path: Path, monkeypatch):
     assert len(store.chunks) == 0
     assert store.bm25 is None
     assert len(store.chunk_ids) == 0
+
+
+def test_vector_store_remote_connection_reset_fallback(tmp_path: Path, monkeypatch):
+    from unittest.mock import MagicMock
+    from archaeologist.config import settings
+
+    qdrant_dir = tmp_path / "qdrant_fallback_db"
+    monkeypatch.setattr(settings, "QDRANT_PATH", qdrant_dir)
+    monkeypatch.setenv("QDRANT_URL", "https://dead-cluster.example.qdrant.io")
+    monkeypatch.setenv("QDRANT_API_KEY", "test-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    broken_remote = MagicMock()
+    broken_remote.get_collections.side_effect = ConnectionResetError(104, "Connection reset by peer")
+    broken_remote.delete_collection.side_effect = ConnectionResetError(104, "Connection reset by peer")
+    broken_remote.create_collection.side_effect = ConnectionResetError(104, "Connection reset by peer")
+    broken_remote.upsert.side_effect = ConnectionResetError(104, "Connection reset by peer")
+
+    from qdrant_client import QdrantClient
+
+    original_qdrant_client = QdrantClient
+
+    def fake_qdrant_client(*args, **kwargs):
+        if "url" in kwargs:
+            return broken_remote
+        return original_qdrant_client(*args, **kwargs)
+
+    monkeypatch.setattr("archaeologist.store.vector_store.QdrantClient", fake_qdrant_client)
+    monkeypatch.setattr("archaeologist.store.vector_store.time.sleep", lambda *_args: None)
+
+    store = HybridVectorStore(collection_name="test_fallback_collection")
+    chunks = [
+        CodeChunk(
+            chunk_id="app.py::hello::L1-L4",
+            file_path="app.py",
+            language="python",
+            chunk_type="function",
+            name="hello",
+            content="def hello(): return 'world'",
+            start_line=1,
+            end_line=4,
+        )
+    ]
+    store.ingest_chunks(chunks, lineage_map={})
+
+    assert store._using_local_fallback is True
+    assert len(store.chunks) == 1
+    results = store.search("hello", top_k=1)
+    assert len(results) == 1
+    assert results[0].name == "hello"
