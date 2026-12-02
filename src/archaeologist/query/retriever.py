@@ -16,6 +16,35 @@ class CodebaseRetriever:
         self.parser = ASTCodeParser()
         self.extractor: GitExtractor = None
         self.dep_graph: CodeDependencyGraph = None
+        self.current_repo_id: str = ""
+        self.current_commit_sha: str = ""
+
+    def get_cache_context(self) -> tuple[str, str]:
+        """Returns (repo_id, commit_sha) used to namespace and auto-invalidate RAG caches."""
+        repo_id = self.current_repo_id
+        if not repo_id:
+            if self.extractor and getattr(self.extractor, "target", None):
+                repo_id = str(self.extractor.target).strip().rstrip("/")
+            else:
+                repo_id = "default_repo"
+
+        commit_sha = self.current_commit_sha
+        if not commit_sha and self.extractor and hasattr(self.extractor, "get_head_sha"):
+            sha = self.extractor.get_head_sha()
+            if sha and sha != "unknown":
+                commit_sha = sha
+
+        if not commit_sha:
+            # Deterministic fallback fingerprint from indexed chunk IDs so re-indexing invalidates stale cache
+            chunks = getattr(self.store, "chunks", {})
+            if chunks:
+                import hashlib
+                joined = "|".join(sorted(chunks.keys()))
+                commit_sha = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:12]
+            else:
+                commit_sha = "empty"
+
+        return repo_id, commit_sha
 
     def ingest_repository(self, target: str, progress_callback=None) -> Dict[str, Any]:
         """Clones repo, parses AST chunks, mines commit lineage, and indexes into Qdrant."""
@@ -76,13 +105,16 @@ class CodebaseRetriever:
         
         # Re-populate lineage in search results during lookup
         self.lineage_map = lineage_map
+        self.current_repo_id = str(target).strip().rstrip("/")
+        self.current_commit_sha = self.extractor.get_head_sha() if hasattr(self.extractor, "get_head_sha") else "unknown"
         
         stats = {
             "repo_path": str(repo_path),
             "commits_mined": len(commits),
             "chunks_indexed": len(all_chunks),
             "files_parsed": file_count,
-            "truncated": truncated
+            "truncated": truncated,
+            "head_commit": self.current_commit_sha
         }
         if progress_callback:
             progress_callback("Ingestion complete!")
@@ -159,3 +191,5 @@ class CodebaseRetriever:
         self.store.clear_cache()
         self.extractor = None
         self.dep_graph = None
+        self.current_repo_id = ""
+        self.current_commit_sha = ""

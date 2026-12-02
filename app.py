@@ -6,6 +6,8 @@ import streamlit as st
 import pandas as pd
 import altair as alt
 import os
+import time
+import uuid
 try:
     for k, v in getattr(st, "secrets", {}).items():
         if isinstance(v, str) and k not in os.environ:
@@ -16,6 +18,8 @@ except Exception:
 from archaeologist.query.retriever import CodebaseRetriever
 from archaeologist.query.synthesizer import CodeArchaeologistSynthesizer
 from archaeologist.store.supabase_store import SupabaseVectorStore
+from archaeologist.store.redis_cache import RedisQueryCache
+from archaeologist.store.vector_store import SearchResult
 
 st.set_page_config(
     page_title="The Codebase Archaeologist",
@@ -178,6 +182,21 @@ st.markdown("""
 def get_retriever():
     return CodebaseRetriever()
 
+@st.cache_resource
+def get_query_cache():
+    return RedisQueryCache()
+
+def _get_cache_context(retriever) -> tuple[str, str]:
+    """Safely extracts (repo_id, commit_sha) even across hot-reloaded cache instances."""
+    if hasattr(retriever, "get_cache_context"):
+        try:
+            return retriever.get_cache_context()
+        except Exception:
+            pass
+    repo_id = st.session_state.get("repo_input_val", "default_repo").strip().rstrip("/") or "default_repo"
+    commit_sha = st.session_state.get("stats", {}).get("head_commit", "unversioned")
+    return repo_id, commit_sha
+
 def render_evidence_card(ev):
     # Convert raw score to simple, human-friendly confidence rating
     match_rating = "🔥 Strong Match" if ev.score >= 0.03 else "⚡ Relevant Match"
@@ -231,6 +250,10 @@ def render_evidence_card(ev):
 # Initialize Session State
 if "retriever" not in st.session_state:
     st.session_state.retriever = get_retriever()
+if "query_cache" not in st.session_state:
+    st.session_state.query_cache = get_query_cache()
+if "client_session_id" not in st.session_state:
+    st.session_state.client_session_id = str(uuid.uuid4())[:12]
 
 # Auto-detect cached database
 if "ingested" not in st.session_state:
@@ -412,6 +435,23 @@ with st.sidebar:
                 st.session_state.nav_page = "🏠 Welcome Hub"
             st.rerun()
 
+    # ⚡ Redis Query Cache & Rate-Limit Telemetry
+    st.markdown("---")
+    st.markdown("### ⚡ Query Cache & Guardrails")
+    try:
+        qcache = st.session_state.query_cache
+        cstats = qcache.get_stats()
+        if cstats["enabled"]:
+            st.caption(f"🟢 Redis Active (`{cstats['backend']}`) • TTL `{cstats['ttl_seconds']//3600}h`")
+            rc1, rc2, rc3 = st.columns(3)
+            rc1.metric("Hits", cstats["hits"])
+            rc2.metric("Misses", cstats["misses"])
+            rc3.metric("Hit %", f"{cstats['hit_rate_percent']}%")
+        else:
+            st.caption("⚪ Redis Cache: Off (fail-open). Set `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` or `REDIS_URL` to enable.")
+    except Exception:
+        pass
+
     # 📜 Persistent History Section from Supabase
     st.markdown("---")
     st.markdown("### 📜 Past Query History")
@@ -497,6 +537,8 @@ elif st.session_state.nav_page == "⛏️ Excavation Workspace" and st.session_s
         for msg in st.session_state.chat_history:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
+                if msg.get("telemetry"):
+                    st.caption(msg["telemetry"])
                 if "evidence" in msg and msg["evidence"]:
                     with st.expander("🔍 View Retrieved AST Evidence & Lineage"):
                         for ev in msg["evidence"]:
@@ -509,32 +551,74 @@ elif st.session_state.nav_page == "⛏️ Excavation Workspace" and st.session_s
                 st.markdown(query)
                 
             with st.chat_message("assistant"):
-                with st.spinner("Excavating evidence & synthesizing historical answer..."):
-                    results = st.session_state.retriever.retrieve(query, top_k=4)
-                    synthesizer = CodeArchaeologistSynthesizer()
-                    answer = synthesizer.synthesize(query, results)
-                    st.session_state.last_results = results
-                    
-                st.markdown(answer)
-                
-                if results:
-                    with st.expander("🔍 View Retrieved AST Evidence & Lineage", expanded=True):
-                        for ev in results:
-                            render_evidence_card(ev)
-                            
-                st.session_state.chat_history.append({
-                    "role": "assistant",
-                    "content": answer,
-                    "evidence": results
-                })
+                qcache = st.session_state.query_cache
+                rl = qcache.check_rate_limit(st.session_state.client_session_id)
+                if not rl.allowed:
+                    warn_msg = f"⏳ Rate limit reached ({rl.limit} queries per {rl.reset_in_sec}s window). Please wait a moment before asking again."
+                    st.warning(warn_msg)
+                    st.session_state.chat_history.append({"role": "assistant", "content": warn_msg})
+                else:
+                    t0 = time.perf_counter()
+                    repo_id, commit_sha = _get_cache_context(st.session_state.retriever)
+                    cached = qcache.get_cached_response(repo_id, commit_sha, query, top_k=4)
 
-                # Save Q&A to Supabase persistent history
-                try:
-                    sb_store = SupabaseVectorStore()
-                    repo_target = st.session_state.get("repo_input_val", "Unknown")
-                    sb_store.save_query_history(repo_target, query, answer)
-                except Exception:
-                    pass
+                    cache_hit = False
+                    results = []
+                    answer = ""
+                    if cached is not None:
+                        try:
+                            results = [
+                                SearchResult(**ev) if isinstance(ev, dict) else ev
+                                for ev in cached.get("evidence", [])
+                            ]
+                            answer = cached["answer"]
+                            cache_hit = True
+                        except Exception:
+                            cache_hit = False
+
+                    if not cache_hit:
+                        with st.spinner("Excavating evidence & synthesizing historical answer..."):
+                            results = st.session_state.retriever.retrieve(query, top_k=4)
+                            synthesizer = CodeArchaeologistSynthesizer()
+                            answer = synthesizer.synthesize(query, results)
+                            evidence_data = [
+                                r.model_dump() if hasattr(r, "model_dump") else r
+                                for r in results
+                            ]
+                            qcache.set_cached_response(repo_id, commit_sha, query, 4, answer, evidence_data)
+
+                    st.session_state.last_results = results
+                    latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+                    if cache_hit:
+                        telemetry = f"⚡ Redis Cache Hit ({qcache.backend}) • {latency_ms} ms • 0 LLM tokens • Commit `{commit_sha}`"
+                    elif qcache.is_enabled():
+                        telemetry = f"🔍 Live RAG Synthesis • {latency_ms} ms • Cached for commit `{commit_sha}`"
+                    else:
+                        telemetry = f"🔍 Live RAG Synthesis • {latency_ms} ms • Commit `{commit_sha}`"
+
+                    st.markdown(answer)
+                    st.caption(telemetry)
+
+                    if results:
+                        with st.expander("🔍 View Retrieved AST Evidence & Lineage", expanded=True):
+                            for ev in results:
+                                render_evidence_card(ev)
+
+                    st.session_state.chat_history.append({
+                        "role": "assistant",
+                        "content": answer,
+                        "telemetry": telemetry,
+                        "evidence": results
+                    })
+
+                    # Save Q&A to Supabase persistent history
+                    try:
+                        sb_store = SupabaseVectorStore()
+                        repo_target = st.session_state.get("repo_input_val", "Unknown")
+                        sb_store.save_query_history(repo_target, query, answer)
+                    except Exception:
+                        pass
                 
         # Side-by-Side Comparison of last search results
         if st.session_state.last_results:

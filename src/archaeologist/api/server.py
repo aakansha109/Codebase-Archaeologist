@@ -1,9 +1,11 @@
+import time
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from archaeologist.query.retriever import CodebaseRetriever
 from archaeologist.query.synthesizer import CodeArchaeologistSynthesizer
 from archaeologist.ingest.health_auditor import CodebaseHealthAuditor
+from archaeologist.store.redis_cache import RedisQueryCache
 
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -22,8 +24,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Global shared retriever instance
+# Global shared retriever and fail-open Redis query cache instances
 retriever = CodebaseRetriever()
+query_cache = RedisQueryCache()
 
 class IngestRequest(BaseModel):
     target: str = Field(..., json_schema_extra={"example": "https://github.com/paperclipai/paperclip"}, description="Git repo URL or local path")
@@ -50,24 +53,83 @@ def ingest_repository(req: IngestRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/v1/query")
-def query_codebase(req: QueryRequest):
-    """Performs HyDE RRF search and synthesizes an architectural explanation."""
+def query_codebase(req: QueryRequest, request: Request):
+    """Performs rate-limited, commit-SHA cached HyDE RRF search and synthesizes an explanation."""
+    client_ip = (
+        request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or (request.client.host if request.client else "global")
+    )
+    rl = query_cache.check_rate_limit(client_ip)
+    if not rl.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded ({rl.limit} queries per {rl.reset_in_sec}s window). Please retry shortly.",
+        )
+
+    t0 = time.perf_counter()
     try:
-        results = retriever.retrieve(req.question, top_k=req.top_k or 4)
+        top_k = req.top_k or 4
+        repo_id, commit_sha = (
+            retriever.get_cache_context()
+            if hasattr(retriever, "get_cache_context")
+            else ("default_repo", "unversioned")
+        )
+
+        cached = query_cache.get_cached_response(repo_id, commit_sha, req.question, top_k=top_k)
+        if cached is not None:
+            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+            return {
+                "question": req.question,
+                "answer": cached["answer"],
+                "evidence": cached.get("evidence", []),
+                "cache_hit": True,
+                "cache_backend": query_cache.backend,
+                "commit_sha": commit_sha,
+                "latency_ms": latency_ms,
+                "rate_limit_remaining": rl.remaining,
+            }
+
+        results = retriever.retrieve(req.question, top_k=top_k)
         if not results:
-            return {"answer": "No relevant code chunks found.", "evidence": []}
-            
+            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+            return {
+                "question": req.question,
+                "answer": "No relevant code chunks found.",
+                "evidence": [],
+                "cache_hit": False,
+                "cache_backend": query_cache.backend,
+                "commit_sha": commit_sha,
+                "latency_ms": latency_ms,
+                "rate_limit_remaining": rl.remaining,
+            }
+
         synthesizer = CodeArchaeologistSynthesizer()
         answer = synthesizer.synthesize(req.question, results)
-        
-        evidence_data = [r.model_dump() if hasattr(r, 'model_dump') else r for r in results]
+        evidence_data = [r.model_dump() if hasattr(r, "model_dump") else r for r in results]
+
+        query_cache.set_cached_response(repo_id, commit_sha, req.question, top_k, answer, evidence_data)
+
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         return {
             "question": req.question,
             "answer": answer,
-            "evidence": evidence_data
+            "evidence": evidence_data,
+            "cache_hit": False,
+            "cache_backend": query_cache.backend,
+            "commit_sha": commit_sha,
+            "latency_ms": latency_ms,
+            "rate_limit_remaining": rl.remaining,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/v1/cache/stats")
+def get_cache_stats():
+    """Returns Redis cache hit/miss telemetry and active rate-limit configuration."""
+    return query_cache.get_stats()
 
 @app.get("/api/v1/health")
 def get_codebase_health():

@@ -77,6 +77,15 @@ class GitExtractor:
             
         return self.repo_path
 
+    def get_head_sha(self) -> str:
+        """Returns the short HEAD commit SHA for cache invalidation, or 'unknown' if unavailable."""
+        if not self.repo:
+            return "unknown"
+        try:
+            return self.repo.head.commit.hexsha[:12]
+        except Exception:
+            return "unknown"
+
     def mine_commit_history(self, max_commits: int = 300) -> List[CommitInfo]:
         """Extracts recent commit timeline and builds file lineage mapping."""
         if not self.repo:
