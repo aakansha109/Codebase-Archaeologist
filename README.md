@@ -28,6 +28,13 @@ Traditional "Chat with your Code" tools treat source code like plain prose textâ
 
 ---
 
+##  Quickstart Guide
+Use the Live Web Application
+
+ **[codebase-archaeologists.streamlit.app](https://codebase-archaeologists.streamlit.app/)**
+
+---
+
 ##  System Architecture
 
 ```
@@ -127,12 +134,7 @@ Traditional "Chat with your Code" tools treat source code like plain prose textâ
 
 ---
 
-##  Quickstart Guide
-Use the Live Web Application
 
- **[codebase-archaeologists.streamlit.app](https://codebase-archaeologists.streamlit.app/)**
-
----
 
 ## Retrieval Ablation Benchmark
 
