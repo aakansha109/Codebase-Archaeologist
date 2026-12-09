@@ -87,23 +87,53 @@ def timeline(
     console.print(table)
 
 @app.command()
-def eval():
-    """Run automated RAG Triad benchmark evaluation (Context Precision, Recall, Faithfulness)."""
+def eval(
+    ablation: bool = typer.Option(False, "--ablation", "-a", help="Run baseline ablation comparison (BM25 vs Dense vs Hybrid RRF vs Rerank)"),
+    top_k: int = typer.Option(4, "--top-k", "-k", help="Top-K retrieved chunks per query"),
+    hyde: bool = typer.Option(False, "--hyde", help="Enable HyDE expansion during evaluation"),
+):
+    """Run automated RAG retrieval benchmark evaluation (HitRate@k, MRR, Precision@k, Recall@k)."""
     console.print(Panel.fit("[bold magenta]📊 Executing Archaeological RAG Benchmark Evaluation...[/bold magenta]", border_style="magenta"))
     
     from evals.evaluate_rag import RAGEvaluator
     evaluator = RAGEvaluator()
-    metrics = evaluator.evaluate_benchmark()
+
+    if ablation:
+        ablation_report = evaluator.run_ablation(top_k=top_k, use_hyde=hyde)
+        table = Table(title="🏛️ Retrieval Ablation Benchmark", show_header=True, header_style="bold green")
+        table.add_column("Retrieval Mode", style="cyan")
+        table.add_column("Queries", justify="right")
+        table.add_column(f"HitRate@{top_k}", justify="right", style="bold yellow")
+        table.add_column(f"Recall@{top_k}", justify="right")
+        table.add_column(f"Precision@{top_k}", justify="right")
+        table.add_column("MRR", justify="right", style="bold green")
+        table.add_column("Avg Latency", justify="right")
+        for mode, m in ablation_report.items():
+            table.add_row(
+                mode,
+                str(m["eval_count"]),
+                f"{m['hit_rate_at_k'] * 100:.1f}%",
+                f"{m['context_recall'] * 100:.1f}%",
+                f"{m['context_precision'] * 100:.1f}%",
+                f"{m['mrr']:.3f}",
+                f"{m['avg_latency_sec'] * 1000:.1f}ms",
+            )
+        console.print(table)
+        return
+
+    metrics = evaluator.evaluate_benchmark(top_k=top_k, use_hyde=hyde)
     
-    table = Table(title="🏛️ Archaeological RAG Triad Benchmark Scores", show_header=True, header_style="bold green")
+    table = Table(title="🏛️ Archaeological RAG Retrieval Benchmark Scores", show_header=True, header_style="bold green")
     table.add_column("Metric", style="cyan")
     table.add_column("Score / Value", style="bold yellow")
     
+    table.add_row("Dataset", metrics.get("dataset_name", "custom"))
     table.add_row("Evaluated Queries", str(metrics["eval_count"]))
-    table.add_row("Context Precision", f"{metrics['context_precision'] * 100:.1f}%")
-    table.add_row("Context Recall", f"{metrics['context_recall'] * 100:.1f}%")
-    table.add_row("RAG Triad F1-Score", f"{metrics['rag_triad_f1'] * 100:.1f}%")
-    table.add_row("Average Search Latency", f"{metrics['avg_latency_sec']}s")
+    table.add_row(f"HitRate@{top_k}", f"{metrics['hit_rate_at_k'] * 100:.1f}%")
+    table.add_row("Mean Reciprocal Rank (MRR)", f"{metrics['mrr']:.3f}")
+    table.add_row(f"Precision@{top_k}", f"{metrics['context_precision'] * 100:.1f}%")
+    table.add_row(f"Recall@{top_k}", f"{metrics['context_recall'] * 100:.1f}%")
+    table.add_row("Average Search Latency", f"{metrics['avg_latency_sec']}s (p95: {metrics['p95_latency_ms']}ms)")
     
     console.print(table)
 

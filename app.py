@@ -901,24 +901,43 @@ elif st.session_state.nav_page == "⛏️ Excavation Workspace" and st.session_s
                 with st.container(border=True):
                     st.markdown("```mermaid\n" + diagram_code + "\n```")
                     
-            # Row 4: Live RAG Benchmark Evaluation Suite
+            # Row 4: Live RAG Benchmark & Ablation Evaluation Suite
             st.markdown("---")
-            st.markdown("#### 📊 RAG Triad Benchmark Evaluation")
+            st.markdown("#### 📊 RAG Retrieval Benchmark & Ablation")
             if st.button("⚡ Run Live RAG Evaluation Benchmark", type="secondary"):
-                with st.spinner("Evaluating Context Precision, Recall & Faithfulness metrics..."):
+                with st.spinner("Running BM25 vs Dense vs Hybrid RRF + Rerank ablation benchmark..."):
                     from evals.evaluate_rag import RAGEvaluator
                     evaluator = RAGEvaluator(retriever=st.session_state.retriever)
-                    eval_metrics = evaluator.evaluate_benchmark()
-                    
+                    ablation_report = evaluator.run_ablation(top_k=4, use_hyde=False)
+                    eval_metrics = ablation_report["hybrid_rerank"]
+
+                    st.caption(
+                        f"Evaluated `{eval_metrics['eval_count']}` queries on dataset `{eval_metrics['dataset_name']}` (top-k=4)"
+                    )
                     e_col1, e_col2, e_col3, e_col4 = st.columns(4)
                     with e_col1:
-                        st.metric("Context Precision", f"{eval_metrics['context_precision']*100:.1f}%")
+                        st.metric("HitRate@4", f"{eval_metrics['hit_rate_at_k']*100:.1f}%")
                     with e_col2:
-                        st.metric("Context Recall", f"{eval_metrics['context_recall']*100:.1f}%")
+                        st.metric("MRR", f"{eval_metrics['mrr']:.3f}")
                     with e_col3:
-                        st.metric("RAG Triad F1-Score", f"{eval_metrics['rag_triad_f1']*100:.1f}%")
+                        st.metric("Recall@4", f"{eval_metrics['context_recall']*100:.1f}%")
                     with e_col4:
-                        st.metric("Avg Search Latency", f"{eval_metrics['avg_latency_sec']}s")
+                        st.metric("Precision@4", f"{eval_metrics['context_precision']*100:.1f}%")
+
+                    with st.expander("📈 Baseline Ablation Comparison (BM25 vs Dense vs Hybrid RRF + Rerank)", expanded=True):
+                        ablation_rows = [
+                            {
+                                "Retrieval Mode": mode,
+                                "Queries": m["eval_count"],
+                                "HitRate@4": f"{m['hit_rate_at_k']*100:.1f}%",
+                                "Recall@4": f"{m['context_recall']*100:.1f}%",
+                                "Precision@4": f"{m['context_precision']*100:.1f}%",
+                                "MRR": f"{m['mrr']:.3f}",
+                                "Avg Latency": f"{m['avg_latency_sec']*1000:.1f} ms",
+                            }
+                            for mode, m in ablation_report.items()
+                        ]
+                        st.table(pd.DataFrame(ablation_rows))
                         
             # Row 5: Report Exporter
             st.markdown("---")

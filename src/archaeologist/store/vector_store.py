@@ -339,42 +339,51 @@ class HybridVectorStore:
             except Exception as fallback_err:
                 print(f"Warning: Local Qdrant fallback upsert failed, continuing with BM25 index: {fallback_err}")
 
-    def search(self, query: str, top_k: int = 5) -> List[SearchResult]:
-        """Performs Reciprocal Rank Fusion (RRF) search over Dense and Sparse results."""
+    def search(self, query: str, top_k: int = 5, mode: str = "hybrid_rerank") -> List[SearchResult]:
+        """Performs retrieval over Dense and Sparse results.
+
+        Modes:
+            - "hybrid_rerank": Dense + BM25 RRF followed by 2-stage rerank (default)
+            - "hybrid_rrf": Dense + BM25 RRF without stage-2 reranking
+            - "dense": Dense vector similarity only
+            - "bm25": Sparse BM25 keyword matching only
+        """
         if not self.chunks:
             return []
-            
+
         rrf_scores: Dict[str, float] = {}
         k = 60  # RRF constant
-        
+        use_dense = mode in ("hybrid_rerank", "hybrid_rrf", "dense")
+        use_bm25 = mode in ("hybrid_rerank", "hybrid_rrf", "bm25")
+
         # 1. Dense Retrieval
         dense_results = []
         query_vec = None
-        
-        vector_size = self._get_vector_size()
-        
-        if vector_size == 768:
-            try:
-                import os
-                api_key = os.getenv("GEMINI_API_KEY")
-                if api_key:
-                    from google import genai
-                    client = genai.Client(api_key=api_key)
-                    response = client.models.embed_content(
-                        model="text-embedding-004",
-                        contents=[query]
-                    )
-                    query_vec = response.embeddings[0].values
-            except Exception as e:
-                print(f"Warning: Gemini query embedding failed: {e}")
-        else:
-            if self.embedder:
+
+        if use_dense:
+            vector_size = self._get_vector_size()
+
+            if vector_size == 768:
                 try:
-                    query_vec = list(self.embedder.embed([query]))[0]
-                except Exception:
-                    pass
-                    
-        if query_vec is not None:
+                    api_key = os.getenv("GEMINI_API_KEY")
+                    if api_key:
+                        from google import genai
+                        client = genai.Client(api_key=api_key)
+                        response = client.models.embed_content(
+                            model="text-embedding-004",
+                            contents=[query]
+                        )
+                        query_vec = response.embeddings[0].values
+                except Exception as e:
+                    print(f"Warning: Gemini query embedding failed: {e}")
+            else:
+                if self.embedder:
+                    try:
+                        query_vec = list(self.embedder.embed([query]))[0]
+                    except Exception:
+                        pass
+
+        if use_dense and query_vec is not None:
             try:
                 dense_hits = []
                 if hasattr(self.client, "query_points"):
@@ -397,9 +406,9 @@ class HybridVectorStore:
                         rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (k + rank + 1))
             except Exception as e:
                 print(f"Warning during Qdrant dense vector search: {e}")
-                
+
         # 2. Sparse (BM25) Keyword Retrieval
-        if self.bm25 and self.chunk_ids:
+        if use_bm25 and self.bm25 and self.chunk_ids:
             query_tokens = self._tokenize(query)
             bm25_scores = self.bm25.get_scores(query_tokens)
             # Get top indices
@@ -408,10 +417,11 @@ class HybridVectorStore:
                 if bm25_scores[idx] > 0:
                     cid = self.chunk_ids[idx]
                     rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (k + rank + 1))
-                    
-        # Sort combined RRF scores to get candidate pool
-        candidate_cids = sorted(rrf_scores.keys(), key=lambda cid: rrf_scores[cid], reverse=True)[:top_k * 3]
-        
+
+        # Sort combined scores to get candidate pool
+        pool_size = top_k * 3 if mode == "hybrid_rerank" else top_k
+        candidate_cids = sorted(rrf_scores.keys(), key=lambda cid: rrf_scores[cid], reverse=True)[:pool_size]
+
         candidates = []
         for cid in candidate_cids:
             chunk = self.chunks.get(cid)
@@ -430,8 +440,10 @@ class HybridVectorStore:
                     metadata=chunk.metadata,
                     lineage=lineage
                 ))
-                
-        return self.rerank(query, candidates, top_k)
+
+        if mode == "hybrid_rerank":
+            return self.rerank(query, candidates, top_k)
+        return candidates[:top_k]
 
     def rerank(self, query: str, candidates: List[SearchResult], top_k: int) -> List[SearchResult]:
         """Cross-encoder style term-density and symbol boost reranking stage."""

@@ -148,10 +148,19 @@ class CodebaseRetriever:
             pass
         return query
 
-    def retrieve(self, query: str, top_k: int = 5, use_hyde: bool = True) -> List[SearchResult]:
+    def retrieve(
+        self,
+        query: str,
+        top_k: int = 5,
+        use_hyde: bool = True,
+        mode: str = "hybrid_rerank",
+    ) -> List[SearchResult]:
         """Retrieves top matches using optional HyDE query expansion and attaches Git lineage dynamically at query time."""
         search_query = self.hyde_expand_query(query) if use_hyde else query
-        results = self.store.search(search_query, top_k=top_k)
+        if mode == "hybrid_rerank":
+            results = self.store.search(search_query, top_k=top_k)
+        else:
+            results = self.store.search(search_query, top_k=top_k, mode=mode)
         
         # Load GitExtractor dynamically if not present (e.g. across CLI runs)
         if not self.extractor and settings.REPOS_DIR.exists():
