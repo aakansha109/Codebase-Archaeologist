@@ -28,10 +28,10 @@ class SearchResult(BaseModel):
 class HybridVectorStore:
     """Combines Qdrant dense vector search with BM25 sparse keyword search via RRF."""
     
-    def __init__(self, collection_name: str = settings.COLLECTION_NAME):
+    def __init__(self, collection_name: str = settings.COLLECTION_NAME, force_local: bool = False):
         self.collection_name = collection_name
         self._using_local_fallback = False
-        self.client = self._create_client()
+        self.client = self._create_client(force_local=force_local)
             
         self.chunks: Dict[str, CodeChunk] = {}
         self.bm25: Optional[BM25Okapi] = None
@@ -180,47 +180,27 @@ class HybridVectorStore:
         """Indexes code chunks into Qdrant (dense) and BM25 (sparse) after clearing previous repository data."""
         if not chunks:
             return
-            
-        # Reset database and memory state to start fresh with the new repository
-        try:
-            self.client.delete_collection(self.collection_name)
-        except Exception:
-            pass
-            
-        import os
+
         api_key = os.getenv("GEMINI_API_KEY")
         use_gemini = bool(api_key)
-        vector_size = 768 if use_gemini else 384
-        
-        try:
-            self.client.create_collection(
-                collection_name=self.collection_name,
-                vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE)
-            )
-        except Exception as e:
-            print(f"Warning: Failed to create collection: {e}")
-        
+
         self.chunks = {}
         self.chunk_ids = []
         self.lineage_map = {}
         self.bm25 = None
-        
-        # Force garbage collection to free up memory from old chunks
+
         import gc
         gc.collect()
-        
-        points = []
-        corpus_tokens = []
-        
-        # Prepare embeddings
+
+        # Prepare embeddings BEFORE creating collection so fallback to FastEmbed sets matching dimension
         texts_to_embed = [f"{c.name}\n{c.docstring or ''}\n{c.content[:500]}" for c in chunks]
-        
         embeddings = []
+
         if use_gemini:
             try:
                 from google import genai
                 client = genai.Client(api_key=api_key)
-                
+
                 # Chunk texts into batches of 100 to avoid payload/limit issues
                 batch_size = 100
                 for start_idx in range(0, len(texts_to_embed), batch_size):
@@ -231,17 +211,37 @@ class HybridVectorStore:
                     )
                     embeddings.extend([e.values for e in response.embeddings])
             except Exception as e:
-                print(f"Warning: Gemini batch embedding failed: {e}")
-                embeddings = [[0.0] * vector_size for _ in chunks]
-        else:
+                print(f"Warning: Gemini batch embedding failed ({e}). Falling back to local FastEmbed...")
+                embeddings = []
+
+        if not embeddings:
             if self.embedder:
                 try:
-                    embeddings = list(self.embedder.embed(texts_to_embed))
+                    embeddings = [list(vec) for vec in self.embedder.embed(texts_to_embed)]
                 except Exception as e:
                     print(f"Warning embedding failed, using dummy vectors: {e}")
-                    embeddings = [[0.0] * vector_size for _ in chunks]
+                    embeddings = [[0.0] * 384 for _ in chunks]
             else:
-                embeddings = [[0.0] * vector_size for _ in chunks]
+                embeddings = [[0.0] * 384 for _ in chunks]
+
+        vector_size = len(embeddings[0]) if embeddings and len(embeddings[0]) > 0 else 384
+
+        # Reset database collection with exact embedding dimensionality
+        try:
+            self.client.delete_collection(self.collection_name)
+        except Exception:
+            pass
+
+        try:
+            self.client.create_collection(
+                collection_name=self.collection_name,
+                vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE)
+            )
+        except Exception as e:
+            print(f"Warning: Failed to create collection: {e}")
+
+        points = []
+        corpus_tokens = []
             
         for i, chunk in enumerate(chunks):
             self.chunks[chunk.chunk_id] = chunk
@@ -419,7 +419,7 @@ class HybridVectorStore:
                     rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (k + rank + 1))
 
         # Sort combined scores to get candidate pool
-        pool_size = top_k * 3 if mode == "hybrid_rerank" else top_k
+        pool_size = top_k * 2 if mode == "hybrid_rerank" else top_k
         candidate_cids = sorted(rrf_scores.keys(), key=lambda cid: rrf_scores[cid], reverse=True)[:pool_size]
 
         candidates = []
@@ -446,34 +446,42 @@ class HybridVectorStore:
         return candidates[:top_k]
 
     def rerank(self, query: str, candidates: List[SearchResult], top_k: int) -> List[SearchResult]:
-        """Cross-encoder style term-density and symbol boost reranking stage."""
+        """Cross-encoder style term-density and stopword-filtered symbol boost reranking stage."""
         if not candidates:
             return []
-            
-        query_tokens = set(self._tokenize(query))
+
+        stopwords = {
+            "a", "an", "and", "are", "as", "at", "be", "between", "by", "can",
+            "do", "does", "for", "from", "get", "how", "if", "in", "into", "is",
+            "it", "make", "of", "on", "or", "set", "that", "the", "this", "to",
+            "use", "using", "via", "what", "when", "where", "which", "why", "with",
+        }
+        raw_tokens = set(self._tokenize(query))
+        query_tokens = {t for t in raw_tokens if len(t) > 1 and t not in stopwords}
+        if not query_tokens:
+            query_tokens = raw_tokens
         if not query_tokens:
             return candidates[:top_k]
-            
+
         scored_candidates = []
         for item in candidates:
             base_score = item.score
-            
-            # Exact symbol name match boost
-            name_tokens = set(self._tokenize(item.name))
+
+            # Stopword-filtered symbol name match boost (proportional so weak tail hits don't leapfrog consensus hits)
+            name_tokens = {t for t in self._tokenize(item.name) if len(t) > 1 and t not in stopwords}
             name_overlap = len(query_tokens.intersection(name_tokens))
-            symbol_boost = name_overlap * 0.05
-            
-            # Content token density score
+            symbol_boost = base_score * min(0.6, 0.25 * name_overlap)
+
+            # Content token density score (gentle tie-breaker)
             content_tokens = self._tokenize(item.content)
             matched_content_tokens = sum(1 for t in content_tokens if t in query_tokens)
-            density_score = (matched_content_tokens / (len(content_tokens) + 10)) * 0.03
-            
+            density_score = (matched_content_tokens / (len(content_tokens) + 20)) * 0.01
+
             final_score = round(base_score + symbol_boost + density_score, 4)
-            
-            # Create updated SearchResult with reranked score
+
             updated = item.model_copy(update={"score": final_score})
             scored_candidates.append(updated)
-            
+
         scored_candidates.sort(key=lambda x: x.score, reverse=True)
         return scored_candidates[:top_k]
 

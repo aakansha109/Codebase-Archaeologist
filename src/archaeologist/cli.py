@@ -96,46 +96,48 @@ def eval(
     console.print(Panel.fit("[bold magenta]📊 Executing Archaeological RAG Benchmark Evaluation...[/bold magenta]", border_style="magenta"))
     
     from evals.evaluate_rag import RAGEvaluator
-    evaluator = RAGEvaluator()
+    evaluator = RAGEvaluator(force_self_repo=ablation)
+    try:
+        if ablation:
+            ablation_report = evaluator.run_ablation(top_k=top_k, use_hyde=hyde)
+            table = Table(title="🏛️ Retrieval Ablation Benchmark", show_header=True, header_style="bold green")
+            table.add_column("Retrieval Mode", style="cyan")
+            table.add_column("Queries", justify="right")
+            table.add_column(f"HitRate@{top_k}", justify="right", style="bold yellow")
+            table.add_column(f"Recall@{top_k}", justify="right")
+            table.add_column(f"Precision@{top_k}", justify="right")
+            table.add_column("MRR", justify="right", style="bold green")
+            table.add_column("Avg Latency", justify="right")
+            for mode, m in ablation_report.items():
+                table.add_row(
+                    mode,
+                    str(m["eval_count"]),
+                    f"{m['hit_rate_at_k'] * 100:.1f}%",
+                    f"{m['context_recall'] * 100:.1f}%",
+                    f"{m['context_precision'] * 100:.1f}%",
+                    f"{m['mrr']:.3f}",
+                    f"{m['avg_latency_sec'] * 1000:.1f}ms",
+                )
+            console.print(table)
+            return
 
-    if ablation:
-        ablation_report = evaluator.run_ablation(top_k=top_k, use_hyde=hyde)
-        table = Table(title="🏛️ Retrieval Ablation Benchmark", show_header=True, header_style="bold green")
-        table.add_column("Retrieval Mode", style="cyan")
-        table.add_column("Queries", justify="right")
-        table.add_column(f"HitRate@{top_k}", justify="right", style="bold yellow")
-        table.add_column(f"Recall@{top_k}", justify="right")
-        table.add_column(f"Precision@{top_k}", justify="right")
-        table.add_column("MRR", justify="right", style="bold green")
-        table.add_column("Avg Latency", justify="right")
-        for mode, m in ablation_report.items():
-            table.add_row(
-                mode,
-                str(m["eval_count"]),
-                f"{m['hit_rate_at_k'] * 100:.1f}%",
-                f"{m['context_recall'] * 100:.1f}%",
-                f"{m['context_precision'] * 100:.1f}%",
-                f"{m['mrr']:.3f}",
-                f"{m['avg_latency_sec'] * 1000:.1f}ms",
-            )
+        metrics = evaluator.evaluate_benchmark(top_k=top_k, use_hyde=hyde)
+        
+        table = Table(title="🏛️ Archaeological RAG Retrieval Benchmark Scores", show_header=True, header_style="bold green")
+        table.add_column("Metric", style="cyan")
+        table.add_column("Score / Value", style="bold yellow")
+        
+        table.add_row("Dataset", metrics.get("dataset_name", "custom"))
+        table.add_row("Evaluated Queries", str(metrics["eval_count"]))
+        table.add_row(f"HitRate@{top_k}", f"{metrics['hit_rate_at_k'] * 100:.1f}%")
+        table.add_row("Mean Reciprocal Rank (MRR)", f"{metrics['mrr']:.3f}")
+        table.add_row(f"Precision@{top_k}", f"{metrics['context_precision'] * 100:.1f}%")
+        table.add_row(f"Recall@{top_k}", f"{metrics['context_recall'] * 100:.1f}%")
+        table.add_row("Average Search Latency", f"{metrics['avg_latency_sec']}s (p95: {metrics['p95_latency_ms']}ms)")
+        
         console.print(table)
-        return
-
-    metrics = evaluator.evaluate_benchmark(top_k=top_k, use_hyde=hyde)
-    
-    table = Table(title="🏛️ Archaeological RAG Retrieval Benchmark Scores", show_header=True, header_style="bold green")
-    table.add_column("Metric", style="cyan")
-    table.add_column("Score / Value", style="bold yellow")
-    
-    table.add_row("Dataset", metrics.get("dataset_name", "custom"))
-    table.add_row("Evaluated Queries", str(metrics["eval_count"]))
-    table.add_row(f"HitRate@{top_k}", f"{metrics['hit_rate_at_k'] * 100:.1f}%")
-    table.add_row("Mean Reciprocal Rank (MRR)", f"{metrics['mrr']:.3f}")
-    table.add_row(f"Precision@{top_k}", f"{metrics['context_precision'] * 100:.1f}%")
-    table.add_row(f"Recall@{top_k}", f"{metrics['context_recall'] * 100:.1f}%")
-    table.add_row("Average Search Latency", f"{metrics['avg_latency_sec']}s (p95: {metrics['p95_latency_ms']}ms)")
-    
-    console.print(table)
+    finally:
+        evaluator.close()
 
 @app.command()
 def health():

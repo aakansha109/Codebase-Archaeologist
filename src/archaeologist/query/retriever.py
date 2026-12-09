@@ -67,6 +67,7 @@ class CodebaseRetriever:
         exclude_dirs = {
             "node_modules", "dist", "build", "__pycache__", "tests", "docs",
             "screenshots", "docker", "releases", "report", "evals", "scripts",
+            "repos", "qdrant_db", "venv", "env", "htmlcov", "coverage",
             ".git", ".github", ".agents", ".claude", "public"
         }
         
@@ -154,6 +155,7 @@ class CodebaseRetriever:
         top_k: int = 5,
         use_hyde: bool = True,
         mode: str = "hybrid_rerank",
+        attach_lineage: bool = True,
     ) -> List[SearchResult]:
         """Retrieves top matches using optional HyDE query expansion and attaches Git lineage dynamically at query time."""
         search_query = self.hyde_expand_query(query) if use_hyde else query
@@ -161,6 +163,9 @@ class CodebaseRetriever:
             results = self.store.search(search_query, top_k=top_k)
         else:
             results = self.store.search(search_query, top_k=top_k, mode=mode)
+
+        if not attach_lineage:
+            return results
         
         # Load GitExtractor dynamically if not present (e.g. across CLI runs)
         if not self.extractor and settings.REPOS_DIR.exists():

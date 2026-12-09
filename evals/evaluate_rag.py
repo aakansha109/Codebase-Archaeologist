@@ -101,30 +101,46 @@ DEFAULT_ARCHAEOLOGIST_BENCHMARK: List[Dict[str, Any]] = [
 class RAGEvaluator:
     """Evaluates retrieval quality (Precision@k, Recall@k, HitRate@k, MRR, latency) and ablations."""
 
-    def __init__(self, retriever: Optional[CodebaseRetriever] = None):
-        self.retriever = retriever or CodebaseRetriever()
+    def __init__(self, retriever: Optional[CodebaseRetriever] = None, force_self_repo: bool = False):
+        self.force_self_repo = force_self_repo
+        self._owns_temp_client = False
+        self.retriever = retriever if (retriever is not None or force_self_repo) else CodebaseRetriever()
         self.synthesizer = CodeArchaeologistSynthesizer()
 
     def _ensure_indexed_for_eval(self) -> None:
-        """If no chunks are loaded yet, ingests the local repository into an isolated temp store."""
-        chunks = getattr(self.retriever.store, "chunks", {})
-        if chunks:
+        """Indexes the local repository into an isolated temp store when needed."""
+        chunks = getattr(self.retriever.store, "chunks", {}) if self.retriever else {}
+        if chunks and not self.force_self_repo:
             return
 
         repo_root = Path(__file__).resolve().parent.parent
         if not (repo_root / "src" / "archaeologist").exists():
+            if self.retriever is None:
+                self.retriever = CodebaseRetriever()
             return
 
         tmp_qdrant_dir = Path(tempfile.mkdtemp(prefix="arch_eval_qdrant_"))
         original_path = settings.QDRANT_PATH
         try:
             settings.QDRANT_PATH = tmp_qdrant_dir
-            eval_store = HybridVectorStore(collection_name="eval_benchmark_col")
+            eval_store = HybridVectorStore(collection_name="eval_benchmark_col", force_local=True)
             eval_retriever = CodebaseRetriever(store=eval_store)
             eval_retriever.ingest_repository(str(repo_root))
             self.retriever = eval_retriever
+            self._owns_temp_client = True
+            self.force_self_repo = False
         finally:
             settings.QDRANT_PATH = original_path
+
+    def close(self) -> None:
+        """Cleanly closes underlying Qdrant client to avoid interpreter shutdown noise."""
+        try:
+            if self.retriever and getattr(self.retriever, "store", None):
+                client = getattr(self.retriever.store, "client", None)
+                if client and hasattr(client, "close"):
+                    client.close()
+        except Exception:
+            pass
 
     def _is_self_repo(self) -> bool:
         chunks = getattr(self.retriever.store, "chunks", {})
@@ -280,9 +296,9 @@ class RAGEvaluator:
             query = item["query"]
             t0 = time.perf_counter()
             if mode == "hybrid_rerank":
-                results = self.retriever.retrieve(query, top_k=top_k, use_hyde=use_hyde)
+                results = self.retriever.retrieve(query, top_k=top_k, use_hyde=use_hyde, attach_lineage=False)
             else:
-                results = self.retriever.retrieve(query, top_k=top_k, use_hyde=use_hyde, mode=mode)
+                results = self.retriever.retrieve(query, top_k=top_k, use_hyde=use_hyde, mode=mode, attach_lineage=False)
             latency = time.perf_counter() - t0
             latency_records.append(latency)
 
@@ -418,20 +434,24 @@ if __name__ == "__main__":
     parser.add_argument("--top-k", type=int, default=4, help="Top-K chunks per query")
     parser.add_argument("--hyde", action="store_true", help="Enable HyDE query expansion (uses GEMINI_API_KEY)")
     parser.add_argument("--faithfulness", action="store_true", help="Score LLM faithfulness via Gemini judge")
+    parser.add_argument("--use-cached", action="store_true", help="Evaluate against currently cached qdrant_db instead of fresh self-repo index")
     args = parser.parse_args()
 
-    evaluator = RAGEvaluator()
-    if args.ablation:
-        ablation = evaluator.run_ablation(top_k=args.top_k, use_hyde=args.hyde)
-        print("\n--- Archaeological Retrieval Ablation Benchmark ---")
-        print(evaluator.format_ablation_markdown(ablation))
-    else:
-        metrics = evaluator.evaluate_benchmark(
-            top_k=args.top_k,
-            use_hyde=args.hyde,
-            evaluate_faithfulness=args.faithfulness,
-        )
-        print("\n--- Archaeological RAG Retrieval Benchmark ---")
-        for k, v in metrics.items():
-            if k != "per_query_results":
-                print(f"  {k}: {v}")
+    evaluator = RAGEvaluator(force_self_repo=not args.use_cached)
+    try:
+        if args.ablation:
+            ablation = evaluator.run_ablation(top_k=args.top_k, use_hyde=args.hyde)
+            print("\n--- Archaeological Retrieval Ablation Benchmark ---")
+            print(evaluator.format_ablation_markdown(ablation))
+        else:
+            metrics = evaluator.evaluate_benchmark(
+                top_k=args.top_k,
+                use_hyde=args.hyde,
+                evaluate_faithfulness=args.faithfulness,
+            )
+            print("\n--- Archaeological RAG Retrieval Benchmark ---")
+            for k, v in metrics.items():
+                if k != "per_query_results":
+                    print(f"  {k}: {v}")
+    finally:
+        evaluator.close()
