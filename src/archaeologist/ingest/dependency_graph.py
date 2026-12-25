@@ -35,15 +35,14 @@ class CodeDependencyGraph:
                 if imp:
                     self.file_imports[chunk.file_path].add(imp)
 
-        # 2. Build cross-reference call graph between symbol definitions
-        all_symbol_names = set(self.symbol_map.keys())
+        # 2. Build cross-reference call graph between symbol definitions in O(N) via token sets
+        all_symbol_names = {s for s in self.symbol_map.keys() if len(s) > 2}
+        ident_regex = re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]*\b')
         for name, chunk in self.symbol_map.items():
-            self.call_graph[name] = set()
-            for other_name in all_symbol_names:
-                if name != other_name and len(other_name) > 2:
-                    # Check if symbol appears in chunk content
-                    if re.search(r'\b' + re.escape(other_name) + r'\b', chunk.content):
-                        self.call_graph[name].add(other_name)
+            tokens = set(ident_regex.findall(chunk.content))
+            matches = tokens.intersection(all_symbol_names)
+            matches.discard(name)
+            self.call_graph[name] = matches
 
     def get_related_symbols(self, symbol_name: str, file_path: str = "") -> Dict[str, List[str]]:
         """Returns related dependencies (callers and callees) for a target symbol."""

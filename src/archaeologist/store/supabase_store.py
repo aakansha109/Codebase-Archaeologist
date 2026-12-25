@@ -22,7 +22,7 @@ class SupabaseVectorStore:
             "apikey": self.supabase_key,
             "Authorization": f"Bearer {self.supabase_key}",
             "Content-Type": "application/json",
-            "Prefer": "return=minimal"
+            "Prefer": "resolution=merge-duplicates,return=minimal"
         }
 
     def is_configured(self) -> bool:
@@ -42,8 +42,8 @@ class SupabaseVectorStore:
             print("Warning: Supabase credentials not set. Operating in local memory fallback mode.")
             return
 
-        # Prepare records for Supabase REST endpoint in safe batches of 50
-        endpoint = f"{self.supabase_url}/rest/v1/{self.table_name}"
+        # Prepare records for Supabase REST endpoint in safe batches of 100 with upsert conflict handling
+        endpoint = f"{self.supabase_url}/rest/v1/{self.table_name}?on_conflict=chunk_id"
         records = []
         for chunk in chunks:
             lineage = lineage_map.get(chunk.file_path, [])
@@ -62,12 +62,13 @@ class SupabaseVectorStore:
             })
             
         try:
-            batch_size = 50
+            batch_size = 100
             for start_idx in range(0, len(records), batch_size):
                 b_records = records[start_idx:start_idx + batch_size]
-                res = requests.post(endpoint, headers=self.headers, json=b_records, timeout=15)
-                if res.status_code not in (200, 201):
+                res = requests.post(endpoint, headers=self.headers, json=b_records, timeout=5)
+                if res.status_code not in (200, 201, 204):
                     print(f"Warning: Supabase insert status {res.status_code}: {res.text}")
+                    break
         except Exception as e:
             print(f"Warning inserting into Supabase: {e}")
 
@@ -110,8 +111,8 @@ class SupabaseVectorStore:
             "answer": answer[:5000]
         }
         try:
-            res = requests.post(endpoint, headers=self.headers, json=[record], timeout=8)
-            return res.status_code in (200, 201)
+            res = requests.post(endpoint, headers=self.headers, json=[record], timeout=3)
+            return res.status_code in (200, 201, 204)
         except Exception as e:
             print(f"Notice saving history to Supabase: {e}")
             return False
@@ -122,7 +123,7 @@ class SupabaseVectorStore:
             return []
         endpoint = f"{self.supabase_url}/rest/v1/excavation_history?select=id,repo_url,question,answer,created_at&order=created_at.desc&limit={limit}"
         try:
-            res = requests.get(endpoint, headers={"apikey": self.supabase_key, "Authorization": f"Bearer {self.supabase_key}"}, timeout=8)
+            res = requests.get(endpoint, headers={"apikey": self.supabase_key, "Authorization": f"Bearer {self.supabase_key}"}, timeout=3)
             if res.status_code == 200:
                 return res.json()
         except Exception as e:

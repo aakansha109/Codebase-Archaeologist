@@ -44,12 +44,12 @@ class HybridVectorStore:
         self._load_cache()
 
     def _create_client(self, force_local: bool = False) -> QdrantClient:
-        """Creates a QdrantClient for cloud URL (with timeout) or local persistent disk storage."""
+        """Creates a QdrantClient for cloud URL (with short timeout) or local persistent disk storage."""
         qdrant_url = os.getenv("QDRANT_URL")
         qdrant_api_key = os.getenv("QDRANT_API_KEY")
         if qdrant_url and not force_local:
             self._using_local_fallback = False
-            return QdrantClient(url=qdrant_url, api_key=qdrant_api_key, timeout=30)
+            return QdrantClient(url=qdrant_url, api_key=qdrant_api_key, timeout=6)
         self._using_local_fallback = bool(qdrant_url and force_local)
         return QdrantClient(path=str(settings.QDRANT_PATH))
 
@@ -160,6 +160,17 @@ class HybridVectorStore:
                 )
         except Exception as e:
             print(f"Warning initializing Qdrant collection: {e}")
+            if os.getenv("QDRANT_URL") and not self._using_local_fallback:
+                try:
+                    self.client = self._create_client(force_local=True)
+                    collections = [c.name for c in self.client.get_collections().collections]
+                    if self.collection_name not in collections:
+                        self.client.create_collection(
+                            collection_name=self.collection_name,
+                            vectors_config=VectorParams(size=expected_size, distance=Distance.COSINE)
+                        )
+                except Exception as local_err:
+                    print(f"Warning initializing local Qdrant fallback: {local_err}")
 
     def _get_vector_size(self) -> int:
         """Determines the vector size of the current collection, defaulting based on API availability."""
@@ -197,22 +208,7 @@ class HybridVectorStore:
         embeddings = []
 
         if use_gemini:
-            try:
-                from google import genai
-                client = genai.Client(api_key=api_key)
-
-                # Chunk texts into batches of 100 to avoid payload/limit issues
-                batch_size = 100
-                for start_idx in range(0, len(texts_to_embed), batch_size):
-                    batch_texts = texts_to_embed[start_idx:start_idx + batch_size]
-                    response = client.models.embed_content(
-                        model="text-embedding-004",
-                        contents=batch_texts
-                    )
-                    embeddings.extend([e.values for e in response.embeddings])
-            except Exception as e:
-                print(f"Warning: Gemini batch embedding failed ({e}). Falling back to local FastEmbed...")
-                embeddings = []
+            embeddings = self._embed_with_gemini(api_key, texts_to_embed)
 
         if not embeddings:
             if self.embedder:
@@ -226,7 +222,7 @@ class HybridVectorStore:
 
         vector_size = len(embeddings[0]) if embeddings and len(embeddings[0]) > 0 else 384
 
-        # Reset database collection with exact embedding dimensionality
+        # Reset database collection with exact embedding dimensionality; switch immediately to local if remote fails
         try:
             self.client.delete_collection(self.collection_name)
         except Exception:
@@ -239,6 +235,19 @@ class HybridVectorStore:
             )
         except Exception as e:
             print(f"Warning: Failed to create collection: {e}")
+            if os.getenv("QDRANT_URL") and not self._using_local_fallback:
+                try:
+                    self.client = self._create_client(force_local=True)
+                    try:
+                        self.client.delete_collection(self.collection_name)
+                    except Exception:
+                        pass
+                    self.client.create_collection(
+                        collection_name=self.collection_name,
+                        vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE)
+                    )
+                except Exception as local_err:
+                    print(f"Warning: Local fallback collection creation failed: {local_err}")
 
         points = []
         corpus_tokens = []
@@ -297,12 +306,38 @@ class HybridVectorStore:
         except Exception as e:
             print(f"Warning: Failed to save lineage cache: {e}")
 
+    def _embed_with_gemini(self, api_key: str, texts: List[str]) -> List[List[float]]:
+        """Attempts Gemini embedding across supported models, returning [] on failure."""
+        try:
+            from google import genai
+            from google.genai import types
+            client = genai.Client(api_key=api_key)
+        except Exception as e:
+            print(f"Warning: Gemini client unavailable for embeddings: {e}")
+            return []
+
+        batch_size = 100
+        for model_name in ("text-embedding-004", "gemini-embedding-001"):
+            try:
+                all_vecs: List[List[float]] = []
+                for start_idx in range(0, len(texts), batch_size):
+                    batch_texts = texts[start_idx:start_idx + batch_size]
+                    kwargs: Dict[str, Any] = {"model": model_name, "contents": batch_texts}
+                    if model_name == "gemini-embedding-001":
+                        kwargs["config"] = types.EmbedContentConfig(output_dimensionality=768)
+                    response = client.models.embed_content(**kwargs)
+                    all_vecs.extend([e.values for e in response.embeddings])
+                return all_vecs
+            except Exception as e:
+                print(f"Warning: Gemini embedding ({model_name}) failed: {e}")
+        return []
+
     def _upsert_points_resilient(self, points: List[PointStruct], vector_size: int) -> None:
-        """Uploads points in batches with retry on connection reset and local Qdrant fallback."""
+        """Uploads points in batches with fast retry on connection reset and local Qdrant fallback."""
         batch_size = 25
         last_error: Optional[Exception] = None
 
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 for b_start in range(0, len(points), batch_size):
                     b_points = points[b_start:b_start + batch_size]
@@ -310,9 +345,9 @@ class HybridVectorStore:
                 return
             except Exception as e:
                 last_error = e
-                print(f"Warning: Qdrant upsert attempt {attempt + 1}/3 failed: {e}")
-                if attempt < 2:
-                    time.sleep(0.5 * (attempt + 1))
+                print(f"Warning: Qdrant upsert attempt {attempt + 1}/2 failed: {e}")
+                if attempt < 1:
+                    time.sleep(0.3)
                     if os.getenv("QDRANT_URL") and not self._using_local_fallback:
                         try:
                             self.client = self._create_client()
@@ -364,18 +399,11 @@ class HybridVectorStore:
             vector_size = self._get_vector_size()
 
             if vector_size == 768:
-                try:
-                    api_key = os.getenv("GEMINI_API_KEY")
-                    if api_key:
-                        from google import genai
-                        client = genai.Client(api_key=api_key)
-                        response = client.models.embed_content(
-                            model="text-embedding-004",
-                            contents=[query]
-                        )
-                        query_vec = response.embeddings[0].values
-                except Exception as e:
-                    print(f"Warning: Gemini query embedding failed: {e}")
+                api_key = os.getenv("GEMINI_API_KEY")
+                if api_key:
+                    vecs = self._embed_with_gemini(api_key, [query])
+                    if vecs:
+                        query_vec = vecs[0]
             else:
                 if self.embedder:
                     try:

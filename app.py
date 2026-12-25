@@ -186,6 +186,14 @@ def get_retriever():
 def get_query_cache():
     return RedisQueryCache()
 
+@st.cache_data(ttl=30)
+def fetch_recent_history(limit: int = 5):
+    """Caches Supabase history queries briefly so UI reruns stay instantaneous."""
+    sb_inst = SupabaseVectorStore()
+    if not sb_inst.is_configured():
+        return []
+    return sb_inst.get_recent_history(limit=limit)
+
 def _get_cache_context(retriever) -> tuple[str, str]:
     """Safely extracts (repo_id, commit_sha) even across hot-reloaded cache instances."""
     if hasattr(retriever, "get_cache_context"):
@@ -313,11 +321,12 @@ with st.sidebar:
                 st.session_state.stats = stats
                 st.session_state.ingested = True
                 
-                # Cloud sync to Supabase pgvector if credentials configured
+                # Cloud sync to Supabase pgvector if credentials configured (capped to avoid UI timeouts)
                 try:
                     sb_store = SupabaseVectorStore()
                     if sb_store.is_configured():
-                        sb_chunks = list(st.session_state.retriever.store.chunks.values())
+                        sb_chunks = list(st.session_state.retriever.store.chunks.values())[:300]
+                        st.write(f"⏳ Syncing {len(sb_chunks)} AST chunks to Supabase...")
                         sb_store.ingest_chunks(sb_chunks, st.session_state.retriever.store.lineage_map)
                         st.session_state.supabase_synced = len(sb_chunks)
                 except Exception as sb_err:
@@ -458,7 +467,7 @@ with st.sidebar:
     try:
         sb_inst = SupabaseVectorStore()
         if sb_inst.is_configured():
-            history_records = sb_inst.get_recent_history(limit=5)
+            history_records = fetch_recent_history(limit=5)
             if history_records:
                 for h in history_records:
                     q_text = h.get("question", "Query")
@@ -616,7 +625,8 @@ elif st.session_state.nav_page == "⛏️ Excavation Workspace" and st.session_s
                     try:
                         sb_store = SupabaseVectorStore()
                         repo_target = st.session_state.get("repo_input_val", "Unknown")
-                        sb_store.save_query_history(repo_target, query, answer)
+                        if sb_store.save_query_history(repo_target, query, answer):
+                            fetch_recent_history.clear()
                     except Exception:
                         pass
                 

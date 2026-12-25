@@ -48,3 +48,27 @@ def test_synthesizer_explain_diff():
     
     explanation = synthesizer.explain_diff("main.py", "hash1", "hash2", diff)
     assert "main.py" in explanation or "Diff Explanation" in explanation
+
+
+def test_synthesizer_gemini_model_fallback_on_404():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    synthesizer = CodeArchaeologistSynthesizer()
+    calls = []
+
+    def fake_generate_content(model, contents):
+        calls.append(model)
+        if model == "gemini-1.5-flash":
+            raise RuntimeError("404 NOT_FOUND: model gemini-1.5-flash is not found")
+        return SimpleNamespace(text="Fallback synthesis answer")
+
+    synthesizer.provider = "gemini"
+    synthesizer.llm = SimpleNamespace(
+        models=SimpleNamespace(generate_content=MagicMock(side_effect=fake_generate_content))
+    )
+
+    out = synthesizer._call_gemini("test prompt")
+    assert out == "Fallback synthesis answer"
+    assert len(calls) >= 2
+    assert calls[0] != calls[1]

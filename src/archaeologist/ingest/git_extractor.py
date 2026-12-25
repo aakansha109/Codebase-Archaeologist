@@ -52,7 +52,12 @@ class GitExtractor:
             if local_dir.exists():
                 try:
                     self.repo = git.Repo(local_dir)
-                    self.repo.remotes.origin.pull()
+                    with self.repo.git.custom_environment(
+                        GIT_TERMINAL_PROMPT="0",
+                        GIT_HTTP_LOW_SPEED_LIMIT="1000",
+                        GIT_HTTP_LOW_SPEED_TIME="20",
+                    ):
+                        self.repo.remotes.origin.pull()
                     self.repo_path = local_dir
                 except Exception:
                     try:
@@ -64,7 +69,16 @@ class GitExtractor:
             if not self.repo or not local_dir.exists():
                 try:
                     settings.REPOS_DIR.mkdir(parents=True, exist_ok=True)
-                    self.repo = git.Repo.clone_from(target_clean, local_dir, depth=15)
+                    self.repo = git.Repo.clone_from(
+                        target_clean,
+                        local_dir,
+                        depth=15,
+                        env={
+                            "GIT_TERMINAL_PROMPT": "0",
+                            "GIT_HTTP_LOW_SPEED_LIMIT": "1000",
+                            "GIT_HTTP_LOW_SPEED_TIME": "20",
+                        },
+                    )
                     self.repo_path = local_dir
                 except Exception as e:
                     raise RuntimeError(f"Failed to clone repository {target_clean}: {e}")

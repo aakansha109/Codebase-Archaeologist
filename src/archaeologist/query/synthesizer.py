@@ -28,6 +28,40 @@ class CodeArchaeologistSynthesizer:
                 pass
         return None
 
+    def _call_gemini(self, prompt: str) -> str:
+        """Calls Gemini with model-deprecation fallback and bounded retry on transient 429/503 errors."""
+        import time
+
+        configured = os.getenv("GEMINI_MODEL", settings.GEMINI_MODEL).strip() or settings.GEMINI_MODEL
+        candidate_models = [configured]
+        for fallback_model in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"):
+            if fallback_model not in candidate_models:
+                candidate_models.append(fallback_model)
+
+        last_err: Optional[Exception] = None
+        for model_name in candidate_models:
+            for attempt in range(2):
+                try:
+                    response = self.llm.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                    )
+                    return response.text
+                except Exception as e:
+                    last_err = e
+                    msg = str(e).lower()
+                    # Immediately switch model on 404/unsupported model errors without sleeping
+                    if "404" in msg or "not found" in msg or "is not supported" in msg:
+                        break
+                    # Fail fast on invalid credentials / bad request
+                    if "401" in msg or "403" in msg or "api_key_invalid" in msg or "400" in msg:
+                        raise e
+                    if attempt == 0:
+                        time.sleep(1.0)
+        if last_err:
+            raise last_err
+        raise RuntimeError("Gemini invocation failed.")
+
     def synthesize(self, query: str, context_results: List[SearchResult]) -> str:
         """Generates the archaeological response."""
         if not context_results:
@@ -67,21 +101,7 @@ class CodeArchaeologistSynthesizer:
         if self.llm:
             try:
                 if self.provider == "gemini":
-                    import time
-                    for attempt in range(4):
-                        try:
-                            # Using official google-genai SDK model inference
-                            response = self.llm.models.generate_content(
-                                model=settings.GEMINI_MODEL,
-                                contents=system_prompt + "\n\n" + user_prompt,
-                            )
-                            return response.text
-                        except Exception as e:
-                            print(f"Error during Gemini LLM invoke (attempt {attempt+1}/4): {e}")
-                            if attempt < 3:
-                                time.sleep(1.5 ** attempt)
-                            else:
-                                raise e
+                    return self._call_gemini(system_prompt + "\n\n" + user_prompt)
                 else:
                     response = self.llm.invoke([
                         {"role": "system", "content": system_prompt},
@@ -149,26 +169,17 @@ class CodeArchaeologistSynthesizer:
             "Format your response in beautiful, clean Markdown. Keep it structured, engaging, and professional."
         )
         
-        import time
-        for attempt in range(4):
-            try:
-                response = self.llm.models.generate_content(
-                    model=settings.GEMINI_MODEL,
-                    contents=prompt
-                )
-                return response.text
-            except Exception as e:
-                if attempt < 3:
-                    time.sleep(2.0 ** attempt)
-                else:
-                    # Fallback to offline briefing with a warning note
-                    return (
-                        "### 🏛️ Repository Excavation Briefing (Offline Fallback)\n\n"
-                        "⚠️ *Gemini API is temporarily experiencing high demand (503). Showing local fallback briefing:*\n\n"
-                        f"**Mined Commits**: {stats.get('commits_mined', 0)} | **AST Chunks**: {stats.get('chunks_indexed', 0)}\n\n"
-                        f"#### Top Active Files:\n{files_str}\n\n"
-                        f"#### Recent Commits Mined:\n{commits_str}"
-                    )
+        try:
+            return self._call_gemini(prompt)
+        except Exception:
+            # Fallback to offline briefing with a warning note
+            return (
+                "### 🏛️ Repository Excavation Briefing (Offline Fallback)\n\n"
+                "⚠️ *Gemini API is temporarily experiencing high demand (503). Showing local fallback briefing:*\n\n"
+                f"**Mined Commits**: {stats.get('commits_mined', 0)} | **AST Chunks**: {stats.get('chunks_indexed', 0)}\n\n"
+                f"#### Top Active Files:\n{files_str}\n\n"
+                f"#### Recent Commits Mined:\n{commits_str}"
+            )
 
     def explain_diff(self, file_path: str, commit_a: str, commit_b: str, diff_content: str) -> str:
         """Explains a Git diff in natural language."""
@@ -194,23 +205,14 @@ class CodeArchaeologistSynthesizer:
             f"**Raw Git Diff**:\n```diff\n{diff_content[:3000]}\n```"
         )
         
-        import time
-        for attempt in range(4):
-            try:
-                response = self.llm.models.generate_content(
-                    model=settings.GEMINI_MODEL,
-                    contents=prompt
-                )
-                return response.text
-            except Exception as e:
-                if attempt < 3:
-                    time.sleep(2.0 ** attempt)
-                else:
-                    return (
-                        "### 🔍 Diff Explanation (Offline Fallback)\n\n"
-                        "⚠️ *Gemini API is temporarily experiencing high demand (503). Showing raw git diff:*\n\n"
-                        f"```diff\n{diff_content[:2000]}\n```"
-                    )
+        try:
+            return self._call_gemini(prompt)
+        except Exception:
+            return (
+                "### 🔍 Diff Explanation (Offline Fallback)\n\n"
+                "⚠️ *Gemini API is temporarily experiencing high demand (503). Showing raw git diff:*\n\n"
+                f"```diff\n{diff_content[:2000]}\n```"
+            )
 
     def generate_architecture_diagram(self, chunks: List[Any], dep_graph: Any = None) -> str:
         """Generates a valid Mermaid.js flowchart string visualizing component architecture & dependencies."""

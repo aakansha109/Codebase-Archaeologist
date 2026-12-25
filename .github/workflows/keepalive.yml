@@ -1,0 +1,46 @@
+name: Free-Tier Database Keep-Alive
+
+on:
+  schedule:
+    # Ping Upstash Redis & Supabase every 3 days to prevent inactivity archival/pausing
+    - cron: "0 9 */3 * *"
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Ping Upstash Redis
+        env:
+          UPSTASH_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+        run: |
+          if [ -z "$UPSTASH_URL" ] || [ -z "$UPSTASH_TOKEN" ]; then
+            echo "Upstash secrets not configured; skipping Redis ping."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 10 \
+            -X POST "${UPSTASH_URL%/}" \
+            -H "Authorization: Bearer ${UPSTASH_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '["PING"]'
+          echo ""
+          echo "Upstash Redis ping succeeded."
+
+      - name: Ping Supabase Postgres
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "Supabase secrets not configured; skipping Supabase ping."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 10 \
+            -G "${SUPABASE_URL%/}/rest/v1/excavation_history" \
+            --data-urlencode "select=id" \
+            --data-urlencode "limit=1" \
+            -H "apikey: ${SUPABASE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_KEY}" > /dev/null
+          echo "Supabase keep-alive query succeeded."
