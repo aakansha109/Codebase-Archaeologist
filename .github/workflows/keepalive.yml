@@ -16,11 +16,17 @@ jobs:
           UPSTASH_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
           UPSTASH_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
         run: |
+          UPSTASH_URL=$(printf '%s' "$UPSTASH_URL" | sed -e 's/^[[:space:]"]*//' -e 's/[[:space:]"]*$//')
+          UPSTASH_TOKEN=$(printf '%s' "$UPSTASH_TOKEN" | sed -e 's/^[[:space:]"]*//' -e 's/[[:space:]"]*$//')
           if [ -z "$UPSTASH_URL" ] || [ -z "$UPSTASH_TOKEN" ]; then
             echo "Upstash secrets not configured; skipping Redis ping."
             exit 0
           fi
-          curl --fail --silent --show-error --max-time 10 \
+          case "$UPSTASH_URL" in
+            http://*|https://*) ;;
+            *) UPSTASH_URL="https://${UPSTASH_URL}" ;;
+          esac
+          curl --fail-with-body --silent --show-error --max-time 10 \
             -X POST "${UPSTASH_URL%/}" \
             -H "Authorization: Bearer ${UPSTASH_TOKEN}" \
             -H "Content-Type: application/json" \
@@ -33,14 +39,28 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
+          SUPABASE_URL=$(printf '%s' "$SUPABASE_URL" | sed -e 's/^[[:space:]"]*//' -e 's/[[:space:]"]*$//')
+          SUPABASE_KEY=$(printf '%s' "$SUPABASE_KEY" | sed -e 's/^[[:space:]"]*//' -e 's/[[:space:]"]*$//')
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
             echo "Supabase secrets not configured; skipping Supabase ping."
             exit 0
           fi
-          curl --fail --silent --show-error --max-time 10 \
-            -G "${SUPABASE_URL%/}/rest/v1/excavation_history" \
-            --data-urlencode "select=id" \
-            --data-urlencode "limit=1" \
-            -H "apikey: ${SUPABASE_KEY}" \
-            -H "Authorization: Bearer ${SUPABASE_KEY}" > /dev/null
+          case "$SUPABASE_URL" in
+            http://*|https://*) ;;
+            *) SUPABASE_URL="https://${SUPABASE_URL}" ;;
+          esac
+          if [[ "$SUPABASE_KEY" == eyJ* ]]; then
+            curl --fail-with-body --silent --show-error --max-time 10 \
+              -G "${SUPABASE_URL%/}/rest/v1/excavation_history" \
+              --data-urlencode "select=id" \
+              --data-urlencode "limit=1" \
+              -H "apikey: ${SUPABASE_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_KEY}" > /dev/null
+          else
+            curl --fail-with-body --silent --show-error --max-time 10 \
+              -G "${SUPABASE_URL%/}/rest/v1/excavation_history" \
+              --data-urlencode "select=id" \
+              --data-urlencode "limit=1" \
+              -H "apikey: ${SUPABASE_KEY}" > /dev/null
+          fi
           echo "Supabase keep-alive query succeeded."

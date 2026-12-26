@@ -24,3 +24,17 @@ def test_supabase_vector_store():
     results = store.search("main", top_k=1)
     assert len(results) == 1
     assert results[0].name == "main"
+
+
+def test_supabase_headers_handle_publishable_and_jwt_keys(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+
+    monkeypatch.setenv("SUPABASE_KEY", "sb_publishable_abc123")
+    pub_store = SupabaseVectorStore()
+    assert pub_store.headers["apikey"] == "sb_publishable_abc123"
+    assert "Authorization" not in pub_store.headers
+
+    monkeypatch.setenv("SUPABASE_KEY", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig")
+    jwt_store = SupabaseVectorStore()
+    assert jwt_store.headers["apikey"].startswith("eyJ")
+    assert jwt_store.headers["Authorization"].startswith("Bearer eyJ")

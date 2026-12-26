@@ -16,14 +16,19 @@ class SupabaseVectorStore:
         self.chunks: Dict[str, CodeChunk] = {}
         self.lineage_map: Dict[str, Any] = {}
 
+    def _auth_headers(self) -> Dict[str, str]:
+        """Builds Supabase REST auth headers; avoids Bearer JWT header for opaque sb_publishable_ keys."""
+        hdrs = {"apikey": self.supabase_key}
+        if self.supabase_key.startswith("eyJ"):
+            hdrs["Authorization"] = f"Bearer {self.supabase_key}"
+        return hdrs
+
     @property
     def headers(self) -> Dict[str, str]:
-        return {
-            "apikey": self.supabase_key,
-            "Authorization": f"Bearer {self.supabase_key}",
-            "Content-Type": "application/json",
-            "Prefer": "resolution=merge-duplicates,return=minimal"
-        }
+        hdrs = self._auth_headers()
+        hdrs["Content-Type"] = "application/json"
+        hdrs["Prefer"] = "resolution=merge-duplicates,return=minimal"
+        return hdrs
 
     def is_configured(self) -> bool:
         return bool(self.supabase_url and self.supabase_key)
@@ -123,7 +128,7 @@ class SupabaseVectorStore:
             return []
         endpoint = f"{self.supabase_url}/rest/v1/excavation_history?select=id,repo_url,question,answer,created_at&order=created_at.desc&limit={limit}"
         try:
-            res = requests.get(endpoint, headers={"apikey": self.supabase_key, "Authorization": f"Bearer {self.supabase_key}"}, timeout=3)
+            res = requests.get(endpoint, headers=self._auth_headers(), timeout=3)
             if res.status_code == 200:
                 return res.json()
         except Exception as e:
