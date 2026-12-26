@@ -49,16 +49,18 @@ jobs:
             http://*|https://*) ;;
             *) SUPABASE_URL="https://${SUPABASE_URL}" ;;
           esac
+          SUPABASE_URL="${SUPABASE_URL%/}"
+          SUPABASE_URL="${SUPABASE_URL%/rest/v1}"
           if [[ "$SUPABASE_KEY" == eyJ* ]]; then
             curl --fail-with-body --silent --show-error --max-time 10 \
-              -G "${SUPABASE_URL%/}/rest/v1/excavation_history" \
+              -G "${SUPABASE_URL}/rest/v1/code_chunks" \
               --data-urlencode "select=id" \
               --data-urlencode "limit=1" \
               -H "apikey: ${SUPABASE_KEY}" \
               -H "Authorization: Bearer ${SUPABASE_KEY}" > /dev/null
           else
             curl --fail-with-body --silent --show-error --max-time 10 \
-              -G "${SUPABASE_URL%/}/rest/v1/excavation_history" \
+              -G "${SUPABASE_URL}/rest/v1/code_chunks" \
               --data-urlencode "select=id" \
               --data-urlencode "limit=1" \
               -H "apikey: ${SUPABASE_KEY}" > /dev/null
